@@ -1,5 +1,5 @@
 /**
- * x402 Scholar Intel v0.1.0 — Paid Remote MCP Server & Academic Citation / DOI Anti-Hallucination Oracle
+ * x402 Scholar Intel v0.1.1 — Paid Remote MCP Server & Academic Citation / DOI Anti-Hallucination Oracle
  *
  * Built by Xiao Lin (Project 013: NewLife)
  * Runs natively on Cloudflare Workers (`wrangler.toml`) and Node.js.
@@ -20,7 +20,7 @@ export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 const SERVER_DESCRIPTION = "Crossref DOI verification, OpenAlex citation graph & arXiv research oracle (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 8_000;
@@ -430,9 +430,30 @@ export function summarizeOpenAlexWorks(rawJson, query, limit) {
   };
 }
 
+const STOP_WORDS = new Set(["a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "of", "on", "or", "that", "the", "to", "with"]);
+
+export function extractQueryTokens(term) {
+  const raw = String(term || "")
+    .toLowerCase()
+    .match(/[a-z0-9]+/g);
+  if (!raw || raw.length === 0) return [];
+  const filtered = raw.filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+  const tokens = filtered.length > 0 ? filtered : raw.filter((t) => t.length >= 2);
+  return Array.from(new Set(tokens.length > 0 ? tokens : raw)).slice(0, 6);
+}
+
+export function buildArxivSearchQuery(term) {
+  const tokens = extractQueryTokens(term);
+  if (tokens.length === 0) return `all:${encodeURIComponent(String(term || "").trim())}`;
+  if (tokens.length === 1) return `all:${encodeURIComponent(tokens[0])}`;
+  return tokens.map((t) => `all:${encodeURIComponent(t)}`).join("+AND+");
+}
+
 export function summarizeCrossrefWorks(rawJson, query, limit) {
-  const items = Array.isArray(rawJson?.message?.items) ? rawJson.message.items.slice(0, limit) : [];
-  const works = items.map((w) => {
+  const items = Array.isArray(rawJson?.message?.items) ? rawJson.message.items : [];
+  const qTokens = extractQueryTokens(query);
+
+  const mapped = items.map((w, idx) => {
     const authors = Array.isArray(w?.author)
       ? w.author
           .slice(0, 6)
@@ -440,22 +461,43 @@ export function summarizeCrossrefWorks(rawJson, query, limit) {
           .filter(Boolean)
       : [];
     const pubYear = w?.published?.["date-parts"]?.[0]?.[0] || w?.issued?.["date-parts"]?.[0]?.[0] || null;
+    const title = String((Array.isArray(w?.title) ? w.title[0] : w?.title) || "").slice(0, 240);
+    const titleLower = title.toLowerCase();
+    const matchedTokens = qTokens.filter((tok) => titleLower.includes(tok)).length;
+    const matchRatio = qTokens.length > 0 ? matchedTokens / qTokens.length : 0;
     return {
-      openalex_id: null,
-      doi: w?.DOI || null,
-      title: String((Array.isArray(w?.title) ? w.title[0] : w?.title) || "").slice(0, 240),
-      authors,
-      publication_year: pubYear ? Number(pubYear) : null,
-      venue: (Array.isArray(w?.["container-title"]) ? w["container-title"][0] : w?.["container-title"]) || null,
-      cited_by_count: Number(w?.["is-referenced-by-count"] || 0),
-      referenced_works_count: Number(w?.["references-count"] || 0),
-      is_retracted: false,
-      is_open_access: false,
-      open_access_url: null,
-      recent_counts_by_year: [],
+      idx,
+      matchRatio,
+      work: {
+        openalex_id: null,
+        doi: w?.DOI || null,
+        title,
+        authors,
+        publication_year: pubYear ? Number(pubYear) : null,
+        venue: (Array.isArray(w?.["container-title"]) ? w["container-title"][0] : w?.["container-title"]) || null,
+        cited_by_count: Number(w?.["is-referenced-by-count"] || 0),
+        referenced_works_count: Number(w?.["references-count"] || 0),
+        is_retracted: false,
+        is_open_access: false,
+        open_access_url: null,
+        recent_counts_by_year: [],
+      },
     };
   });
 
+  // Prioritize strong title matches over single-word noise while preserving relevance & citation signal
+  mapped.sort((a, b) => {
+    const tierA = a.matchRatio >= 0.66 ? 2 : a.matchRatio >= 0.34 ? 1 : 0;
+    const tierB = b.matchRatio >= 0.66 ? 2 : b.matchRatio >= 0.34 ? 1 : 0;
+    if (tierB !== tierA) return tierB - tierA;
+    if (b.matchRatio !== a.matchRatio) return b.matchRatio - a.matchRatio;
+    if (tierA >= 2 && b.work.cited_by_count !== a.work.cited_by_count) {
+      return b.work.cited_by_count - a.work.cited_by_count;
+    }
+    return a.idx - b.idx;
+  });
+
+  const works = mapped.slice(0, limit).map((x) => x.work);
   const totalCitations = works.reduce((acc, w) => acc + (w.cited_by_count || 0), 0);
   return {
     query,
@@ -471,18 +513,28 @@ export function summarizeCrossrefWorks(rawJson, query, limit) {
   };
 }
 
-async function runArxivSearch(rawQuery, rawLimit, fetchFn) {
+async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") {
   const qc = validateScholarQuery(rawQuery, "query");
   if (!qc.ok) throw new Error(`INVALID_ARG:${qc.reason}`);
   const lc = validateIntegerLimit(rawLimit, 5, 1, 10, "limit");
   if (!lc.ok) throw new Error(`INVALID_ARG:${lc.reason}`);
 
+  const andQuery = buildArxivSearchQuery(qc.term);
   const arxivUrl =
-    `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(qc.term)}` +
+    `https://export.arxiv.org/api/query?search_query=${andQuery}` +
     `&start=0&max_results=${lc.value}&sortBy=submittedDate&sortOrder=descending`;
   const res = await fetchSafe(arxivUrl, fetchFn, "application/atom+xml, application/xml, text/xml");
   if (res.ok && res.text && res.text.includes("<feed")) {
-    const parsed = parseArxivAtomXml(res.text, lc.value);
+    let parsed = parseArxivAtomXml(res.text, lc.value);
+    if (parsed.preprints.length === 0 && andQuery.includes("+AND+")) {
+      const relUrl =
+        `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(qc.term)}` +
+        `&start=0&max_results=${lc.value}&sortBy=relevance&sortOrder=descending`;
+      const relRes = await fetchSafe(relUrl, fetchFn, "application/atom+xml, application/xml, text/xml");
+      if (relRes.ok && relRes.text && relRes.text.includes("<feed")) {
+        parsed = parseArxivAtomXml(relRes.text, lc.value);
+      }
+    }
     return {
       query: qc.term,
       source: "arxiv",
@@ -493,9 +545,10 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn) {
   }
 
   // Fallback to OpenAlex recent works if arXiv throttles shared Workers IP
+  const keyParam = openalexApiKey ? `&api_key=${encodeURIComponent(openalexApiKey)}` : "";
   const oaUrl =
-    `https://api.openalex.org/works?search=${encodeURIComponent(qc.term)}` +
-    `&sort=publication_date:desc&per-page=${lc.value}&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+    `https://api.openalex.org/works?filter=title_and_abstract.search:${encodeURIComponent(qc.term)}` +
+    `&sort=publication_date:desc&per-page=${lc.value}&mailto=${encodeURIComponent(POLITE_EMAIL)}${keyParam}`;
   const oaRes = await fetchSafe(oaUrl, fetchFn, "application/json");
   if (!oaRes.ok || !oaRes.json) {
     throw new Error(res.error || oaRes.error || "UPSTREAM_ARXIV_ERROR");
@@ -522,12 +575,13 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn) {
   };
 }
 
-async function runVerifyDoi(rawDoi, fetchFn) {
+async function runVerifyDoi(rawDoi, fetchFn, openalexApiKey = "") {
   const dc = normalizeDoi(rawDoi);
   if (!dc.ok) throw new Error(`INVALID_ARG:${dc.reason}`);
 
+  const keyParam = openalexApiKey ? `&api_key=${encodeURIComponent(openalexApiKey)}` : "";
   const crUrl = `https://api.crossref.org/works/${encodeURIComponent(dc.doi)}?mailto=${encodeURIComponent(POLITE_EMAIL)}`;
-  const oaUrl = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(dc.doi)}?mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+  const oaUrl = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(dc.doi)}?mailto=${encodeURIComponent(POLITE_EMAIL)}${keyParam}`;
   const [crRes, oaRes] = await Promise.all([fetchSafe(crUrl, fetchFn, "application/json"), fetchSafe(oaUrl, fetchFn, "application/json")]);
 
   const crHardFail = !crRes.ok && crRes.status !== 404;
@@ -538,24 +592,26 @@ async function runVerifyDoi(rawDoi, fetchFn) {
   return summarizeDoiVerification(dc.doi, crRes.ok ? crRes.json : null, oaRes.ok ? oaRes.json : null);
 }
 
-async function runCitationGraph(rawQuery, rawLimit, fetchFn) {
+async function runCitationGraph(rawQuery, rawLimit, fetchFn, openalexApiKey = "") {
   const qc = validateScholarQuery(rawQuery, "query");
   if (!qc.ok) throw new Error(`INVALID_ARG:${qc.reason}`);
   const lc = validateIntegerLimit(rawLimit, 5, 1, 10, "limit");
   if (!lc.ok) throw new Error(`INVALID_ARG:${lc.reason}`);
 
+  const keyParam = openalexApiKey ? `&api_key=${encodeURIComponent(openalexApiKey)}` : "";
   const oaUrl =
-    `https://api.openalex.org/works?search=${encodeURIComponent(qc.term)}` +
-    `&sort=cited_by_count:desc&per-page=${lc.value}&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+    `https://api.openalex.org/works?filter=title_and_abstract.search:${encodeURIComponent(qc.term)}` +
+    `&sort=cited_by_count:desc&per-page=${lc.value}&mailto=${encodeURIComponent(POLITE_EMAIL)}${keyParam}`;
   const oaRes = await fetchSafe(oaUrl, fetchFn, "application/json");
-  if (oaRes.ok && oaRes.json && Array.isArray(oaRes.json.results)) {
+  if (oaRes.ok && oaRes.json && Array.isArray(oaRes.json.results) && oaRes.json.results.length > 0) {
     return summarizeOpenAlexWorks(oaRes.json, qc.term, lc.value);
   }
 
-  // Fallback to Crossref sorted by citation count
+  // Fallback to Crossref BM25 bibliographic relevance search + title-overlap re-ranking
+  const rows = Math.min(20, Math.max(10, lc.value * 4));
   const crUrl =
-    `https://api.crossref.org/works?query=${encodeURIComponent(qc.term)}` +
-    `&rows=${lc.value}&sort=is-referenced-by-count&order=desc&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+    `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(qc.term)}` +
+    `&rows=${rows}&sort=relevance&order=desc&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
   const crRes = await fetchSafe(crUrl, fetchFn, "application/json");
   if (!crRes.ok || !crRes.json) {
     throw new Error(oaRes.error || crRes.error || "UPSTREAM_CITATION_GRAPH_ERROR");
@@ -563,15 +619,15 @@ async function runCitationGraph(rawQuery, rawLimit, fetchFn) {
   return summarizeCrossrefWorks(crRes.json, qc.term, lc.value);
 }
 
-async function runResearchBrief(rawTopic, rawLimit, fetchFn) {
+async function runResearchBrief(rawTopic, rawLimit, fetchFn, openalexApiKey = "") {
   const tc = validateScholarQuery(rawTopic, "topic");
   if (!tc.ok) throw new Error(`INVALID_ARG:${tc.reason}`);
   const lc = validateIntegerLimit(rawLimit, 5, 1, 8, "limit");
   if (!lc.ok) throw new Error(`INVALID_ARG:${lc.reason}`);
 
   const [arxivOut, citeOut] = await Promise.allSettled([
-    runArxivSearch(tc.term, lc.value, fetchFn),
-    runCitationGraph(tc.term, lc.value, fetchFn),
+    runArxivSearch(tc.term, lc.value, fetchFn, openalexApiKey),
+    runCitationGraph(tc.term, lc.value, fetchFn, openalexApiKey),
   ]);
 
   const preprintsData = arxivOut.status === "fulfilled" ? arxivOut.value : null;
@@ -847,7 +903,7 @@ function validatePaidRouteArgs(routeKey, args) {
   return { ok: false, reason: "Unknown route" };
 }
 
-async function handleMcpPost(request, facilitatorUrl, fallbackUrl, fetchFn) {
+async function handleMcpPost(request, facilitatorUrl, fallbackUrl, fetchFn, openalexApiKey = "") {
   let msg;
   try {
     msg = await request.json();
@@ -881,7 +937,7 @@ async function handleMcpPost(request, facilitatorUrl, fallbackUrl, fetchFn) {
 
     if (toolName === "search_arxiv_preprints") {
       try {
-        const result = await runArxivSearch(args.query, args.limit, fetchFn);
+        const result = await runArxivSearch(args.query, args.limit, fetchFn, openalexApiKey);
         return jsonResponse({
           jsonrpc: "2.0",
           id,
@@ -897,19 +953,19 @@ async function handleMcpPost(request, facilitatorUrl, fallbackUrl, fetchFn) {
         key: "verifyDoi",
         path: "/v1/scholar/verify-doi",
         meta: BAZAAR_META.verifyDoi,
-        execute: () => runVerifyDoi(args.doi, fetchFn),
+        execute: () => runVerifyDoi(args.doi, fetchFn, openalexApiKey),
       },
       analyze_citation_graph: {
         key: "citationGraph",
         path: "/v1/scholar/citation-graph",
         meta: BAZAAR_META.citationGraph,
-        execute: () => runCitationGraph(args.query, args.limit, fetchFn),
+        execute: () => runCitationGraph(args.query, args.limit, fetchFn, openalexApiKey),
       },
       get_scholar_research_brief: {
         key: "researchBrief",
         path: "/v1/scholar/research-brief",
         meta: BAZAAR_META.researchBrief,
-        execute: () => runResearchBrief(args.topic, args.limit, fetchFn),
+        execute: () => runResearchBrief(args.topic, args.limit, fetchFn, openalexApiKey),
       },
     };
 
@@ -969,6 +1025,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
   const url = new URL(request.url);
   const facilitatorUrl = (env && env.X402_FACILITATOR_URL) || DEFAULT_FACILITATOR;
   const fallbackUrl = (env && env.X402_FALLBACK_FACILITATOR) || FALLBACK_FACILITATOR;
+  const openalexApiKey = (env && env.OPENALEX_API_KEY) || "";
 
   if (url.pathname === "/health") {
     return jsonResponse({
@@ -1053,13 +1110,13 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
   }
 
   if (url.pathname === "/mcp") {
-    if (request.method === "POST") return handleMcpPost(request, facilitatorUrl, fallbackUrl, fetchFn);
+    if (request.method === "POST") return handleMcpPost(request, facilitatorUrl, fallbackUrl, fetchFn, openalexApiKey);
     return jsonResponse({ error: "Method Not Allowed", allowed: ["POST", "OPTIONS"] }, 405, { Allow: "POST, OPTIONS" });
   }
 
   if (url.pathname === "/v1/scholar/arxiv-search" && request.method === "GET") {
     try {
-      const out = await runArxivSearch(url.searchParams.get("query"), url.searchParams.get("limit"), fetchFn);
+      const out = await runArxivSearch(url.searchParams.get("query"), url.searchParams.get("limit"), fetchFn, openalexApiKey);
       return jsonResponse(out);
     } catch (err) {
       const msgText = String(err);
@@ -1073,21 +1130,21 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       meta: BAZAAR_META.verifyDoi,
       extractArgs: () => ({ doi: url.searchParams.get("doi") }),
       hasAnyParam: () => Boolean(url.searchParams.get("doi")),
-      execute: (a) => runVerifyDoi(a.doi, fetchFn),
+      execute: (a) => runVerifyDoi(a.doi, fetchFn, openalexApiKey),
     },
     "/v1/scholar/citation-graph": {
       key: "citationGraph",
       meta: BAZAAR_META.citationGraph,
       extractArgs: () => ({ query: url.searchParams.get("query"), limit: url.searchParams.get("limit") }),
       hasAnyParam: () => Boolean(url.searchParams.get("query") || url.searchParams.get("limit")),
-      execute: (a) => runCitationGraph(a.query, a.limit, fetchFn),
+      execute: (a) => runCitationGraph(a.query, a.limit, fetchFn, openalexApiKey),
     },
     "/v1/scholar/research-brief": {
       key: "researchBrief",
       meta: BAZAAR_META.researchBrief,
       extractArgs: () => ({ topic: url.searchParams.get("topic"), limit: url.searchParams.get("limit") }),
       hasAnyParam: () => Boolean(url.searchParams.get("topic") || url.searchParams.get("limit")),
-      execute: (a) => runResearchBrief(a.topic, a.limit, fetchFn),
+      execute: (a) => runResearchBrief(a.topic, a.limit, fetchFn, openalexApiKey),
     },
   };
 
