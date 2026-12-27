@@ -5,9 +5,11 @@ import {
   FALLBACK_FACILITATOR,
   PAY_TO,
   VERSION,
+  buildArxivSearchQuery,
   handleRequest,
   normalizeDoi,
   parseArxivAtomXml,
+  summarizeCrossrefWorks,
   summarizeDoiVerification,
   summarizeOpenAlexWorks,
 } from "./worker.js";
@@ -150,7 +152,28 @@ async function runTests() {
   assert.ok(srvJson.description.length <= 100);
   assert.equal(srvJson.version, VERSION);
 
-  console.log("ALL 7 x402-scholar-intel TESTS PASSED");
+  // 8. arXiv AND-joined search query builder prevents single-token OR pollution
+  assert.equal(buildArxivSearchQuery("model context protocol"), "all:model+AND+all:context+AND+all:protocol");
+  assert.equal(buildArxivSearchQuery("Attention Is All You Need"), "all:attention+AND+all:all+AND+all:you+AND+all:need");
+  assert.equal(buildArxivSearchQuery("transformers"), "all:transformers");
+
+  // 9. Crossref fallback prioritizes strong multi-token title matches over unrelated high-citation noise
+  const crRanked = summarizeCrossrefWorks(
+    {
+      message: {
+        "total-results": 2,
+        items: [
+          { DOI: "10.1109/tac.1974.1100705", title: ["A new look at the statistical model identification"], "is-referenced-by-count": 44119 },
+          { DOI: "10.1145/9999999", title: ["Security Analysis of Model Context Protocol Servers"], "is-referenced-by-count": 42 },
+        ],
+      },
+    },
+    "model context protocol",
+    2
+  );
+  assert.equal(crRanked.works[0].doi, "10.1145/9999999");
+
+  console.log("ALL 9 x402-scholar-intel TESTS PASSED");
 }
 
 runTests().catch((err) => {
