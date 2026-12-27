@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.importecuadorsa-maker/x402-scholar-intel",
+  "description": "Crossref DOI verification, OpenAlex citation graph & arXiv research oracle (Remote MCP + x402).",
+  "repository": {
+    "url": "https://github.com/importecuadorsa-maker/x402-scholar-intel",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "websiteUrl": "https://x402-scholar-intel.xiaolin-tools.workers.dev",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://x402-scholar-intel.xiaolin-tools.workers.dev/mcp"
+    }
+  ]
+}
