@@ -1,6 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.importecuadorsa-maker/x402-scholar-intel",
+  "title": "x402 Scholar Intel",
   "description": "Crossref DOI verification, OpenAlex citation graph & arXiv research oracle (Remote MCP + x402).",
   "repository": {
     "url": "https://github.com/importecuadorsa-maker/x402-scholar-intel",
