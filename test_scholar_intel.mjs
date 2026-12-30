@@ -173,31 +173,32 @@ async function runTests() {
   );
   assert.equal(crRanked.works[0].doi, "10.1145/9999999");
 
-  // 10. Free /v1/scholar/arxiv-search falls back cleanly through arXiv -> OpenAlex -> Crossref
-  const fallbackChain = [];
-  const mockTripleFallback = async (url) => {
+  // 10. Free /v1/scholar/arxiv-search hedges across OpenAlex, Europe PMC & Crossref (slim select) when arXiv 429s
+  const fallbackSeen = [];
+  const mockQuadFallback = async (url) => {
     const u = String(url);
     if (u.startsWith("https://export.arxiv.org/")) {
-      fallbackChain.push("arxiv");
+      fallbackSeen.push("arxiv");
       return new Response("Rate limited", { status: 429 });
     }
     if (u.startsWith("https://api.openalex.org/")) {
-      fallbackChain.push("openalex");
+      fallbackSeen.push("openalex");
       return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429 });
     }
-    if (u.startsWith("https://api.crossref.org/works")) {
-      fallbackChain.push("crossref");
+    if (u.startsWith("https://www.ebi.ac.uk/europepmc/")) {
+      fallbackSeen.push("europepmc");
       return new Response(
         JSON.stringify({
-          message: {
-            "total-results": 1,
-            items: [
+          hitCount: 42,
+          resultList: {
+            result: [
               {
-                DOI: "10.1145/3700001",
-                title: ["Model Context Protocol Security"],
-                author: [{ given: "Ada", family: "Lovelace" }],
-                issued: { "date-parts": [[2026]] },
-                "is-referenced-by-count": 12,
+                id: "PPR1382686",
+                source: "PPR",
+                doi: "10.64898/2026.11.26.769389",
+                title: "An AI Connector Using Model Context Protocol",
+                authorString: "Ada Lovelace, Alan Turing.",
+                firstPublicationDate: "2026-11-26",
               },
             ],
           },
@@ -205,18 +206,23 @@ async function runTests() {
         { status: 200 }
       );
     }
+    if (u.startsWith("https://api.crossref.org/works")) {
+      assert.ok(u.includes("select="), "Crossref query must use slim select=");
+      fallbackSeen.push("crossref");
+      return new Response(JSON.stringify({ message: { "total-results": 0, items: [] } }), { status: 200 });
+    }
     throw new Error(`Unexpected URL: ${u}`);
   };
   const rArxivFb = await handleRequest(
     new Request("https://scholar.example/v1/scholar/arxiv-search?query=model+context+protocol&limit=3"),
     {},
-    mockTripleFallback
+    mockQuadFallback
   );
   assert.equal(rArxivFb.status, 200);
   const fbJson = await rArxivFb.json();
-  assert.equal(fbJson.source, "crossref_fallback");
-  assert.equal(fbJson.preprints[0].doi, "10.1145/3700001");
-  assert.deepEqual(fallbackChain, ["arxiv", "openalex", "crossref"]);
+  assert.equal(fbJson.source, "europepmc_fallback");
+  assert.equal(fbJson.preprints[0].doi, "10.64898/2026.11.26.769389");
+  assert.ok(fallbackSeen.includes("arxiv") && fallbackSeen.includes("europepmc") && fallbackSeen.includes("crossref"));
 
   console.log("ALL 10 x402-scholar-intel TESTS PASSED");
 }
