@@ -20,7 +20,7 @@ export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
-export const VERSION = "0.1.1";
+export const VERSION = "0.1.2";
 const SERVER_DESCRIPTION = "Crossref DOI verification, OpenAlex citation graph & arXiv research oracle (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 8_000;
@@ -213,9 +213,9 @@ export function validateIntegerLimit(raw, defaultVal, minVal, maxVal, fieldName)
   return { ok: true, value: n };
 }
 
-async function fetchSafe(url, fetchFn, accept = "application/json") {
+async function fetchSafe(url, fetchFn, accept = "application/json", timeoutMs = FETCH_TIMEOUT_MS) {
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const resp = await fetchFn(url, {
       method: "GET",
@@ -523,14 +523,14 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") 
   const arxivUrl =
     `https://export.arxiv.org/api/query?search_query=${andQuery}` +
     `&start=0&max_results=${lc.value}&sortBy=submittedDate&sortOrder=descending`;
-  const res = await fetchSafe(arxivUrl, fetchFn, "application/atom+xml, application/xml, text/xml");
+  const res = await fetchSafe(arxivUrl, fetchFn, "application/atom+xml, application/xml, text/xml", 5_000);
   if (res.ok && res.text && res.text.includes("<feed")) {
     let parsed = parseArxivAtomXml(res.text, lc.value);
     if (parsed.preprints.length === 0 && andQuery.includes("+AND+")) {
       const relUrl =
         `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(qc.term)}` +
         `&start=0&max_results=${lc.value}&sortBy=relevance&sortOrder=descending`;
-      const relRes = await fetchSafe(relUrl, fetchFn, "application/atom+xml, application/xml, text/xml");
+      const relRes = await fetchSafe(relUrl, fetchFn, "application/atom+xml, application/xml, text/xml", 4_500);
       if (relRes.ok && relRes.text && relRes.text.includes("<feed")) {
         parsed = parseArxivAtomXml(relRes.text, lc.value);
       }
@@ -544,22 +544,51 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") 
     };
   }
 
-  // Fallback to OpenAlex recent works if arXiv throttles shared Workers IP
+  // Fallback Tier 2: OpenAlex recent works if arXiv throttles or times out on shared Workers IP
   const keyParam = openalexApiKey ? `&api_key=${encodeURIComponent(openalexApiKey)}` : "";
   const oaUrl =
     `https://api.openalex.org/works?filter=title_and_abstract.search:${encodeURIComponent(qc.term)}` +
     `&sort=publication_date:desc&per-page=${lc.value}&mailto=${encodeURIComponent(POLITE_EMAIL)}${keyParam}`;
-  const oaRes = await fetchSafe(oaUrl, fetchFn, "application/json");
-  if (!oaRes.ok || !oaRes.json) {
-    throw new Error(res.error || oaRes.error || "UPSTREAM_ARXIV_ERROR");
+  const oaRes = await fetchSafe(oaUrl, fetchFn, "application/json", 4_500);
+  if (oaRes.ok && oaRes.json && Array.isArray(oaRes.json.results)) {
+    const oaSum = summarizeOpenAlexWorks(oaRes.json, qc.term, lc.value);
+    return {
+      query: qc.term,
+      source: "openalex_fallback",
+      total_results: oaSum.total_matching_works,
+      returned_count: oaSum.returned_count,
+      preprints: oaSum.works.map((w) => ({
+        arxiv_id: null,
+        doi: w.doi,
+        title: w.title,
+        authors: w.authors,
+        published_date: w.publication_year ? String(w.publication_year) : null,
+        categories: [],
+        summary_excerpt: null,
+        abs_url: w.doi ? `https://doi.org/${w.doi}` : w.openalex_id,
+        pdf_url: w.open_access_url,
+      })),
+      timestamp_utc: new Date().toISOString(),
+      disclaimer: DISCLAIMER,
+    };
   }
-  const oaSum = summarizeOpenAlexWorks(oaRes.json, qc.term, lc.value);
+
+  // Fallback Tier 3: Crossref bibliographic relevance search (high availability on Cloudflare edge)
+  const rows = Math.min(15, Math.max(8, lc.value * 3));
+  const crUrl =
+    `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(qc.term)}` +
+    `&rows=${rows}&sort=relevance&order=desc&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+  const crRes = await fetchSafe(crUrl, fetchFn, "application/json", 5_000);
+  if (!crRes.ok || !crRes.json) {
+    throw new Error(res.error || oaRes.error || crRes.error || "UPSTREAM_ARXIV_ERROR");
+  }
+  const crSum = summarizeCrossrefWorks(crRes.json, qc.term, lc.value);
   return {
     query: qc.term,
-    source: "openalex_fallback",
-    total_results: oaSum.total_matching_works,
-    returned_count: oaSum.returned_count,
-    preprints: oaSum.works.map((w) => ({
+    source: "crossref_fallback",
+    total_results: crSum.total_matching_works,
+    returned_count: crSum.returned_count,
+    preprints: crSum.works.map((w) => ({
       arxiv_id: null,
       doi: w.doi,
       title: w.title,
@@ -567,8 +596,8 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") 
       published_date: w.publication_year ? String(w.publication_year) : null,
       categories: [],
       summary_excerpt: null,
-      abs_url: w.doi ? `https://doi.org/${w.doi}` : w.openalex_id,
-      pdf_url: w.open_access_url,
+      abs_url: w.doi ? `https://doi.org/${w.doi}` : null,
+      pdf_url: null,
     })),
     timestamp_utc: new Date().toISOString(),
     disclaimer: DISCLAIMER,
