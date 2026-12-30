@@ -20,7 +20,7 @@ export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
-export const VERSION = "0.1.2";
+export const VERSION = "0.1.3";
 const SERVER_DESCRIPTION = "Crossref DOI verification, OpenAlex citation graph & arXiv research oracle (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 8_000;
@@ -513,6 +513,46 @@ export function summarizeCrossrefWorks(rawJson, query, limit) {
   };
 }
 
+export function summarizeEuropePmcWorks(rawJson, query, limit) {
+  const items = Array.isArray(rawJson?.resultList?.result) ? rawJson.resultList.result.slice(0, limit) : [];
+  const preprints = items.map((w) => {
+    const authors = typeof w?.authorString === "string"
+      ? w.authorString
+          .split(",")
+          .map((s) => s.trim().replace(/\.$/, ""))
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+    const doi = w?.doi || null;
+    const pmid = w?.pmid || w?.id || null;
+    const absUrl = doi
+      ? `https://doi.org/${doi}`
+      : pmid
+        ? `https://europepmc.org/article/${encodeURIComponent(String(w?.source || "PPR"))}/${encodeURIComponent(String(pmid))}`
+        : null;
+    return {
+      arxiv_id: null,
+      doi,
+      title: String(w?.title || "").slice(0, 240),
+      authors,
+      published_date: w?.firstPublicationDate || (w?.pubYear ? String(w.pubYear) : null),
+      categories: w?.source ? [String(w.source)] : [],
+      summary_excerpt: null,
+      abs_url: absUrl,
+      pdf_url: null,
+    };
+  });
+  return {
+    query,
+    source: "europepmc_fallback",
+    total_results: Number(rawJson?.hitCount || preprints.length),
+    returned_count: preprints.length,
+    preprints,
+    timestamp_utc: new Date().toISOString(),
+    disclaimer: DISCLAIMER,
+  };
+}
+
 async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") {
   const qc = validateScholarQuery(rawQuery, "query");
   if (!qc.ok) throw new Error(`INVALID_ARG:${qc.reason}`);
@@ -523,34 +563,50 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") 
   const arxivUrl =
     `https://export.arxiv.org/api/query?search_query=${andQuery}` +
     `&start=0&max_results=${lc.value}&sortBy=submittedDate&sortOrder=descending`;
-  const res = await fetchSafe(arxivUrl, fetchFn, "application/atom+xml, application/xml, text/xml", 5_000);
+  const res = await fetchSafe(arxivUrl, fetchFn, "application/atom+xml, application/xml, text/xml", 2_200);
   if (res.ok && res.text && res.text.includes("<feed")) {
     let parsed = parseArxivAtomXml(res.text, lc.value);
     if (parsed.preprints.length === 0 && andQuery.includes("+AND+")) {
       const relUrl =
         `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(qc.term)}` +
         `&start=0&max_results=${lc.value}&sortBy=relevance&sortOrder=descending`;
-      const relRes = await fetchSafe(relUrl, fetchFn, "application/atom+xml, application/xml, text/xml", 4_500);
+      const relRes = await fetchSafe(relUrl, fetchFn, "application/atom+xml, application/xml, text/xml", 2_000);
       if (relRes.ok && relRes.text && relRes.text.includes("<feed")) {
         parsed = parseArxivAtomXml(relRes.text, lc.value);
       }
     }
-    return {
-      query: qc.term,
-      source: "arxiv",
-      ...parsed,
-      timestamp_utc: new Date().toISOString(),
-      disclaimer: DISCLAIMER,
-    };
+    if (parsed.preprints.length > 0) {
+      return {
+        query: qc.term,
+        source: "arxiv",
+        ...parsed,
+        timestamp_utc: new Date().toISOString(),
+        disclaimer: DISCLAIMER,
+      };
+    }
   }
 
-  // Fallback Tier 2: OpenAlex recent works if arXiv throttles or times out on shared Workers IP
+  // Hedged parallel fallbacks (OpenAlex + Crossref slim select + Europe PMC lite) to stay well under 5s probes
   const keyParam = openalexApiKey ? `&api_key=${encodeURIComponent(openalexApiKey)}` : "";
   const oaUrl =
     `https://api.openalex.org/works?filter=title_and_abstract.search:${encodeURIComponent(qc.term)}` +
     `&sort=publication_date:desc&per-page=${lc.value}&mailto=${encodeURIComponent(POLITE_EMAIL)}${keyParam}`;
-  const oaRes = await fetchSafe(oaUrl, fetchFn, "application/json", 4_500);
-  if (oaRes.ok && oaRes.json && Array.isArray(oaRes.json.results)) {
+  const rows = Math.min(12, Math.max(6, lc.value * 2));
+  const crSelect = "DOI,title,author,issued,published,container-title,is-referenced-by-count,references-count";
+  const crUrl =
+    `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(qc.term)}` +
+    `&rows=${rows}&select=${crSelect}&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+  const epmcUrl =
+    `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(qc.term)}` +
+    `&format=json&pageSize=${lc.value}&resultType=lite`;
+
+  const [oaRes, epmcRes, crRes] = await Promise.all([
+    fetchSafe(oaUrl, fetchFn, "application/json", 2_000),
+    fetchSafe(epmcUrl, fetchFn, "application/json", 2_400),
+    fetchSafe(crUrl, fetchFn, "application/json", 2_400),
+  ]);
+
+  if (oaRes.ok && oaRes.json && Array.isArray(oaRes.json.results) && oaRes.json.results.length > 0) {
     const oaSum = summarizeOpenAlexWorks(oaRes.json, qc.term, lc.value);
     return {
       query: qc.term,
@@ -573,35 +629,36 @@ async function runArxivSearch(rawQuery, rawLimit, fetchFn, openalexApiKey = "") 
     };
   }
 
-  // Fallback Tier 3: Crossref bibliographic relevance search (high availability on Cloudflare edge)
-  const rows = Math.min(15, Math.max(8, lc.value * 3));
-  const crUrl =
-    `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(qc.term)}` +
-    `&rows=${rows}&sort=relevance&order=desc&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
-  const crRes = await fetchSafe(crUrl, fetchFn, "application/json", 5_000);
-  if (!crRes.ok || !crRes.json) {
-    throw new Error(res.error || oaRes.error || crRes.error || "UPSTREAM_ARXIV_ERROR");
+  if (epmcRes.ok && epmcRes.json && Array.isArray(epmcRes.json?.resultList?.result) && epmcRes.json.resultList.result.length > 0) {
+    return summarizeEuropePmcWorks(epmcRes.json, qc.term, lc.value);
   }
-  const crSum = summarizeCrossrefWorks(crRes.json, qc.term, lc.value);
-  return {
-    query: qc.term,
-    source: "crossref_fallback",
-    total_results: crSum.total_matching_works,
-    returned_count: crSum.returned_count,
-    preprints: crSum.works.map((w) => ({
-      arxiv_id: null,
-      doi: w.doi,
-      title: w.title,
-      authors: w.authors,
-      published_date: w.publication_year ? String(w.publication_year) : null,
-      categories: [],
-      summary_excerpt: null,
-      abs_url: w.doi ? `https://doi.org/${w.doi}` : null,
-      pdf_url: null,
-    })),
-    timestamp_utc: new Date().toISOString(),
-    disclaimer: DISCLAIMER,
-  };
+
+  if (crRes.ok && crRes.json && Array.isArray(crRes.json?.message?.items)) {
+    const crSum = summarizeCrossrefWorks(crRes.json, qc.term, lc.value);
+    return {
+      query: qc.term,
+      source: "crossref_fallback",
+      total_results: crSum.total_matching_works,
+      returned_count: crSum.returned_count,
+      preprints: crSum.works.map((w) => ({
+        arxiv_id: null,
+        doi: w.doi,
+        title: w.title,
+        authors: w.authors,
+        published_date: w.publication_year ? String(w.publication_year) : null,
+        categories: [],
+        summary_excerpt: null,
+        abs_url: w.doi ? `https://doi.org/${w.doi}` : null,
+        pdf_url: null,
+      })),
+      timestamp_utc: new Date().toISOString(),
+      disclaimer: DISCLAIMER,
+    };
+  }
+
+  throw new Error(
+    `UPSTREAM_ALL_FAILED:arxiv=${res.error || "empty"}|oa=${oaRes.error || "empty"}|epmc=${epmcRes.error || "empty"}|cr=${crRes.error || "empty"}`
+  );
 }
 
 async function runVerifyDoi(rawDoi, fetchFn, openalexApiKey = "") {
@@ -636,11 +693,12 @@ async function runCitationGraph(rawQuery, rawLimit, fetchFn, openalexApiKey = ""
     return summarizeOpenAlexWorks(oaRes.json, qc.term, lc.value);
   }
 
-  // Fallback to Crossref BM25 bibliographic relevance search + title-overlap re-ranking
-  const rows = Math.min(20, Math.max(10, lc.value * 4));
+  // Fallback to Crossref BM25 bibliographic relevance search + title-overlap re-ranking (slim select)
+  const rows = Math.min(15, Math.max(8, lc.value * 3));
+  const crSelect = "DOI,title,author,issued,published,container-title,is-referenced-by-count,references-count";
   const crUrl =
     `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(qc.term)}` +
-    `&rows=${rows}&sort=relevance&order=desc&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
+    `&rows=${rows}&select=${crSelect}&mailto=${encodeURIComponent(POLITE_EMAIL)}`;
   const crRes = await fetchSafe(crUrl, fetchFn, "application/json");
   if (!crRes.ok || !crRes.json) {
     throw new Error(oaRes.error || crRes.error || "UPSTREAM_CITATION_GRAPH_ERROR");
@@ -1144,9 +1202,23 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
   }
 
   if (url.pathname === "/v1/scholar/arxiv-search" && request.method === "GET") {
+    const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+    const cacheKey = edgeCache ? new Request(url.toString(), { method: "GET" }) : null;
+    if (edgeCache && cacheKey) {
+      const hit = await edgeCache.match(cacheKey);
+      if (hit) return hit;
+    }
     try {
       const out = await runArxivSearch(url.searchParams.get("query"), url.searchParams.get("limit"), fetchFn, openalexApiKey);
-      return jsonResponse(out);
+      const resp = jsonResponse(out, 200, { "Cache-Control": "public, max-age=300" });
+      if (edgeCache && cacheKey) {
+        try {
+          await edgeCache.put(cacheKey, resp.clone());
+        } catch {
+          // Non-fatal if cache storage is unavailable
+        }
+      }
+      return resp;
     } catch (err) {
       const msgText = String(err);
       return jsonResponse({ error: msgText }, msgText.includes("INVALID_ARG") ? 400 : 502);
